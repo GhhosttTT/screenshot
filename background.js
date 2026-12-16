@@ -220,6 +220,44 @@ async function lockOverlay(tabId) {
   }
 }
 
+// captureVisibleTab always captures the active tab in the specified window.
+async function captureSelectedTab(tabId, options) {
+  const tab = await chrome.tabs.get(tabId);
+  const windowId = tab.windowId;
+  if (!tab.active || !Number.isInteger(windowId)) {
+    throw new Error('截图标签页已切换，请返回原页面重试');
+  }
+
+  let changed = false;
+  const onActivated = (active) => {
+    if (active.windowId === windowId && active.tabId !== tabId) changed = true;
+  };
+  const verifyActive = async () => {
+    const current = await chrome.tabs.get(tabId);
+    if (changed || !current.active || current.windowId !== windowId) {
+      throw new Error('截图标签页已切换，请返回原页面重试');
+    }
+  };
+
+  chrome.tabs.onActivated.addListener(onActivated);
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'HIDE_OVERLAY_FOR_CAPTURE' });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await verifyActive();
+    const screenshot = await chrome.tabs.captureVisibleTab(windowId, options);
+    await verifyActive();
+    return screenshot;
+  } finally {
+    chrome.tabs.onActivated.removeListener(onActivated);
+    try {
+      await chrome.tabs.sendMessage(tabId, { type: 'SHOW_OVERLAY_AFTER_CAPTURE' });
+    } catch (error) {
+      // The source tab may have closed. Do not mask the capture result.
+      console.debug('无法恢复截图遮罩:', error);
+    }
+  }
+}
+
 /**
  * 截取屏幕截图
  */
@@ -238,25 +276,13 @@ async function captureScreenshot(tabId) {
       return;
     }
 
-    // 发送消息让 content script 临时隐藏遮罩层
-    await chrome.tabs.sendMessage(tabId, { type: 'HIDE_OVERLAY_FOR_CAPTURE' });
-    
-    // 等待更长时间确保遮罩层已完全隐藏并且浏览器已重绘
-    await new Promise(resolve => setTimeout(resolve, 200));
-
-    // 获取配置
     const configResult = await chrome.storage.sync.get('config');
     const config = configResult.config || {};
     const format = config.imageFormat || 'png';
-
-    // 截取可见标签页
-    const dataUrl = await chrome.tabs.captureVisibleTab(null, {
+    const dataUrl = await captureSelectedTab(tabId, {
       format: format === 'png' ? 'png' : 'jpeg',
       quality: format === 'jpeg' ? (config.imageQuality || 90) : undefined
     });
-
-    // 恢复遮罩层显示
-    await chrome.tabs.sendMessage(tabId, { type: 'SHOW_OVERLAY_AFTER_CAPTURE' });
 
     // 裁剪图片
     const croppedBlob = await cropImage(dataUrl, area, format);
@@ -295,32 +321,24 @@ async function captureScreenshot(tabId) {
  * 裁剪图片
  */
 async function cropImage(dataUrl, area, format) {
-  return new Promise((resolve, reject) => {
-    // 将 base64 转换为 Blob
-    fetch(dataUrl)
-      .then(res => res.blob())
-      .then(blob => {
-        // 使用 createImageBitmap 代替 Image
-        return createImageBitmap(blob);
-      })
-      .then(imageBitmap => {
-        const canvas = new OffscreenCanvas(area.width, area.height);
-        const ctx = canvas.getContext('2d');
-        
-        ctx.drawImage(
-          imageBitmap,
-          area.x, area.y, area.width, area.height,
-          0, 0, area.width, area.height
-        );
-
-        return canvas.convertToBlob({ 
-          type: `image/${format}`,
-          quality: format === 'jpeg' ? 0.9 : undefined
-        });
-      })
-      .then(resolve)
-      .catch(reject);
-  });
+  const response = await fetch(dataUrl);
+  const imageBitmap = await createImageBitmap(await response.blob());
+  try {
+    const canvas = new OffscreenCanvas(area.width, area.height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('无法初始化截图画布');
+    ctx.drawImage(
+      imageBitmap,
+      area.x, area.y, area.width, area.height,
+      0, 0, area.width, area.height
+    );
+    return await canvas.convertToBlob({
+      type: `image/${format}`,
+      quality: format === 'jpeg' ? 0.9 : undefined
+    });
+  } finally {
+    imageBitmap.close();
+  }
 }
 
 /**
