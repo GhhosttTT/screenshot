@@ -5,6 +5,7 @@
 
 // 存储活动标签页的状态
 const tabStates = new Map();
+const capturesInProgress = new Set();
 
 // 当前会话的文件夹名称
 let currentSessionFolder = null;
@@ -262,6 +263,9 @@ async function captureSelectedTab(tabId, options) {
  * 截取屏幕截图
  */
 async function captureScreenshot(tabId) {
+  // One operation owns a tab's overlay until capture and download finish.
+  if (capturesInProgress.has(tabId)) return;
+  capturesInProgress.add(tabId);
   try {
     // 检查是否有保存的区域
     const result = await chrome.storage.local.get(`area_${tabId}`);
@@ -314,6 +318,8 @@ async function captureScreenshot(tabId) {
     } catch (msgError) {
       console.error('发送错误消息失败:', msgError);
     }
+  } finally {
+    capturesInProgress.delete(tabId);
   }
 }
 
