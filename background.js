@@ -95,12 +95,18 @@ chrome.commands.onCommand.addListener(async (command) => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // 快速截图相关
   if (message.type === 'SAVE_AREA') {
-    // 保存截图区域
-    if (sender.tab && sender.tab.id) {
-      chrome.storage.local.set({ [`area_${sender.tab.id}`]: message.data });
-      tabStates.set(sender.tab.id, { hasArea: true });
+    const tabId = sender.tab?.id;
+    if (!Number.isInteger(tabId)) {
+      sendResponse({ success: false, error: '无法识别截图区域所属的标签页' });
+      return;
     }
-    sendResponse({ success: true });
+    chrome.storage.local.set({ [`area_${tabId}`]: message.data }).then(() => {
+      tabStates.set(tabId, { hasArea: true });
+      sendResponse({ success: true });
+    }).catch(error => {
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
   } else if (message.type === 'GET_CONFIG') {
     // 获取配置
     chrome.storage.sync.get('config', (result) => {
@@ -297,14 +303,15 @@ async function captureScreenshot(tabId) {
     // 下载文件
     await downloadImage(croppedBlob, filename);
 
-    // 增加截图计数
-    await incrementScreenshotCount();
-
-    // 发送成功消息到 Content Script
-    await chrome.tabs.sendMessage(tabId, { 
-      type: 'CAPTURE_SUCCESS',
-      data: { filename }
-    });
+    // The download has already started. A closed tab or badge update
+    // failure must not report that the capture failed.
+    await Promise.allSettled([
+      incrementScreenshotCount(),
+      chrome.tabs.sendMessage(tabId, {
+        type: 'CAPTURE_SUCCESS',
+        data: { filename }
+      })
+    ]);
 
   } catch (error) {
     console.error('截图失败:', error);
@@ -425,17 +432,19 @@ async function downloadImage(blob, filename) {
 /**
  * 增加截图计数
  */
-async function incrementScreenshotCount() {
-  const result = await chrome.storage.local.get('quickScreenshotCount');
-  const count = (result.quickScreenshotCount || 0) + 1;
-  await chrome.storage.local.set({ quickScreenshotCount: count });
-  
-  // 更新徽章
-  chrome.action.setBadgeText({ text: String(count) });
-  chrome.action.setBadgeBackgroundColor({ color: '#667eea' });
-  
-  // 通知 popup 更新统计
-  chrome.runtime.sendMessage({ type: 'STATS_UPDATED' }).catch(() => {});
+let screenshotCountQueue = Promise.resolve();
+
+function incrementScreenshotCount() {
+  const update = screenshotCountQueue.then(async () => {
+    const result = await chrome.storage.local.get('quickScreenshotCount');
+    const count = (result.quickScreenshotCount || 0) + 1;
+    await chrome.storage.local.set({ quickScreenshotCount: count });
+    await chrome.action.setBadgeText({ text: String(count) });
+    await chrome.action.setBadgeBackgroundColor({ color: '#667eea' });
+  });
+  // A storage or badge error should not block later captures.
+  screenshotCountQueue = update.catch(() => {});
+  return update;
 }
 
 /**
@@ -511,6 +520,7 @@ async function toggleScrollShot(tab) {
  * 显示通知
  */
 function showNotification(title, message) {
+  if (!chrome.notifications?.create) return;
   chrome.notifications.create({
     type: 'basic',
     iconUrl: 'icons/icon48.png',
