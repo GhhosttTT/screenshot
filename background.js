@@ -439,6 +439,8 @@ function incrementScreenshotCount() {
     const result = await chrome.storage.local.get('quickScreenshotCount');
     const count = (result.quickScreenshotCount || 0) + 1;
     await chrome.storage.local.set({ quickScreenshotCount: count });
+    // The popup reads the committed count. Its refresh does not depend on the badge.
+    void chrome.runtime.sendMessage({ type: 'STATS_UPDATED' }).catch(() => {});
     await chrome.action.setBadgeText({ text: String(count) });
     await chrome.action.setBadgeBackgroundColor({ color: '#667eea' });
   });
